@@ -276,6 +276,138 @@ def test_merge_state_keeps_both_runs():
     assert m.merge_state(base, ours)["last_searched"] == ours["last_searched"]
     assert m.merge_state({}, {})["last_searched"] == {}
 
+
+class _FakeResp:
+    def __init__(self, status, body):
+        self.status_code = status
+        self._body = body
+        self.text = json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, verdicts):
+        self.verdicts = verdicts
+        self.calls = []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append(json)
+        v = self.verdicts.pop(0)
+        if isinstance(v, int):
+            return _FakeResp(v, {"error": {"message": "bad"}})
+        return _FakeResp(200, {"choices": [{"message": {"content": __import__("json").dumps(v)}}]})
+
+
+def test_ai_parse_result():
+    import ai_screen as a
+    ok = a.parse_result('{"verdict":"apply","sponsorship":"not stated","min_years":2,'
+                        '"resume":"Business Analyst","reason":"fits","quote":""}')
+    assert ok["verdict"] == "APPLY" and ok["min_years"] == 2 and ok["resume"] == "Business Analyst"
+    assert a.parse_result('{"verdict":"YES"}') is None
+    assert a.parse_result("not json") is None
+    bad_resume = a.parse_result('{"verdict":"SKIP","resume":"Chef","min_years":"5"}')
+    assert bad_resume["resume"] == "" and bad_resume["min_years"] is None
+
+
+def test_ai_screen_job(monkeypatch):
+    import ai_screen as a
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert a.screen_job({"title": "x"}) is None          # off without key
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(a, "_working", {"model": None, "json_mode": True})
+    sess = _FakeSession([{"verdict": "SKIP", "sponsorship": "not offered", "min_years": 2,
+                          "resume": "Data Analyst", "reason": "no sponsorship",
+                          "quote": "We do not sponsor visas."}, 401])
+    r = a.screen_job({"title": "Data Analyst", "company": "Acme", "description": "x" * 20000}, session=sess)
+    assert r["verdict"] == "SKIP" and r["quote"] == "We do not sponsor visas."
+    sent = sess.calls[0]
+    assert sent["response_format"] == {"type": "json_object"} and sent["model"] == a.FALLBACK_MODELS[0]
+    assert len(sent["messages"][1]["content"]) < a.MAX_DESCRIPTION_CHARS + 500   # trimmed
+    assert a.screen_job({"title": "y"}, session=sess) is None   # HTTP 401 -> unscreened
+
+
+def test_ai_flow_alerts_and_skip_summary(tmp_path, monkeypatch):
+    import ai_screen as a
+    monkeypatch.setattr(w, "SEEN_FILE", tmp_path / "seen.json")
+    monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state.json")
+    (tmp_path / "seen.json").write_text(json.dumps({"old": "2026-12-09T10:00:00+00:00"}))
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"capital one"})
+    jobs = [make_job("Data Analyst", "Capital One", "2 years experience SQL Python Tableau", site="linkedin"),
+            make_job("Business Analyst", "Capital One", "Visa sponsorship is available. 2 years"),
+            make_job("BI Analyst", "Capital One", "Power BI DAX 2 years")]
+    monkeypatch.setattr(w, "scrape_all", lambda *a_, **k: jobs)
+    verdicts = {"Data Analyst": {"verdict": "MAYBE", "sponsorship": "not stated", "min_years": 2,
+                                 "resume": "Data Analyst", "reason": "sponsorship unclear", "quote": ""},
+                "Business Analyst": {"verdict": "APPLY", "sponsorship": "offered", "min_years": 2,
+                                     "resume": "Business Analyst", "reason": "strong fit",
+                                     "quote": "Visa sponsorship is available."},
+                "BI Analyst": {"verdict": "SKIP", "sponsorship": "clearance required", "min_years": 2,
+                               "resume": "Business Intelligence Analyst", "reason": "needs Secret clearance",
+                               "quote": "Active Secret clearance required."}}
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(a, "screen_job", lambda job, **k: a.parse_result(json.dumps(verdicts[job["title"]])))
+    pushes = []
+    monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
+                        pushes.append((title, msg, priority)) or True)
+    monkeypatch.setattr("sys.argv", ["watcher.py"])
+    assert w.main() == 0
+    titles = [p[0] for p in pushes]
+    assert titles == ["[APPLY] Business Analyst", "[MAYBE] Data Analyst", "AI skipped 1 jobs"], titles
+    assert pushes[0][2] == "high" and pushes[1][2] == "default" and pushes[2][2] == "low"
+    assert pushes[0][1].startswith("AI: APPLY - strong fit")
+    assert '"Visa sponsorship is available."' in pushes[0][1]
+    assert "needs Secret clearance" in pushes[2][1]
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    assert len(seen) == 4   # old + 2 alerted + 1 skipped
+
+
+def test_ai_off_behaves_as_before(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    m = [("k", make_job("Data Analyst", "Capital One", ""), "KNOWN", None)]
+    to_alert, skipped = w.run_ai_screening(m)
+    assert to_alert == m and skipped == []
+
+
+
+class _ScriptedSession:
+    """Answers by (model, json_mode) so fallback order can be tested."""
+    def __init__(self, table):
+        self.table, self.calls = table, []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        key = (json["model"], "response_format" in json)
+        self.calls.append(key)
+        status, body = self.table.get(key, (404, {"error": {"message": "model_not_found"}}))
+        return _FakeResp(status, body)
+
+
+def test_ai_model_and_json_mode_fallback(monkeypatch):
+    import ai_screen as a
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.setattr(a, "_working", {"model": None, "json_mode": True})
+    good = {"choices": [{"message": {"content": "```json\n{\"verdict\":\"APPLY\",\"reason\":\"ok\"}\n```"}}]}
+    m1, m2 = a.FALLBACK_MODELS[0], a.FALLBACK_MODELS[1]
+    sess = _ScriptedSession({
+        (m2, True): (400, {"error": {"message": "Unsupported parameter: response_format"}}),
+        (m2, False): (200, good),
+    })
+    r = a.screen_job({"title": "Data Analyst"}, session=sess)
+    assert r["verdict"] == "APPLY"
+    assert sess.calls == [(m1, True), (m2, True), (m2, False)]
+    # Next job goes straight to the model that worked, without JSON mode
+    sess.calls.clear()
+    a.screen_job({"title": "Data Analyst"}, session=sess)
+    assert sess.calls == [(m2, False)]
+    # A forced model is used alone
+    monkeypatch.setenv("OPENAI_MODEL", "my-model")
+    monkeypatch.setattr(a, "_working", {"model": None, "json_mode": True})
+    sess = _ScriptedSession({})
+    assert a.screen_job({"title": "x"}, session=sess) is None
+    assert sess.calls == [("my-model", True)]
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))

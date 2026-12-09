@@ -107,6 +107,26 @@ Manual alternative: download CSVs from
 https://www.uscis.gov/tools/reports-and-studies/h-1b-employer-data-hub into a
 `uscis_data` folder, run `python build_sponsors.py`, then commit `sponsors.txt`.
 
+## AI screening (OpenAI)
+
+After the keyword filters, `ai_screen.py` sends each matching job's
+description to a small OpenAI model, which marks it:
+
+| Verdict | Meaning | Phone |
+|---|---|---|
+| APPLY | No rule broken, fits your skills | High priority alert, title starts `[APPLY]` |
+| MAYBE | Sponsorship not stated or description missing | Normal alert, `[MAYBE]` |
+| SKIP | No sponsorship, clearance, 4+ years, senior/lead, or not an analyst role | One quiet "AI skipped N jobs" summary |
+
+Alerts show the AI's reason and the exact sponsorship sentence it found.
+
+Setup: add a repository secret `OPENAI_API_KEY` (an API key from
+https://platform.openai.com/api-keys; API billing is separate from ChatGPT
+Plus). Without the secret, screening is off and alerts work as before.
+The script tries `gpt-6-luna`, then `gpt-5-nano`, then `gpt-4o-mini`. To force a
+model, add a repository **variable** `OPENAI_MODEL`. At most
+`MAX_AI_SCREENS_PER_RUN` (40) jobs are screened per run.
+
 ## Reliable 15 minute runs (cron-job.org)
 
 GitHub's own schedule often runs hours late. The watcher covers gaps by

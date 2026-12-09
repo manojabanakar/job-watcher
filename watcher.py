@@ -25,6 +25,8 @@ from pathlib import Path
 
 import requests
 
+import ai_screen
+
 # =============================================================================
 # SETTINGS (edit these)
 # =============================================================================
@@ -262,6 +264,12 @@ ALERT_UNKNOWN_SPONSOR = False
 
 # Push notification limits per run (avoids a flood on busy runs).
 MAX_ALERTS_PER_RUN = 10
+
+# AI screening (ai_screen.py) reads each matching job's description and marks
+# it APPLY / MAYBE / SKIP. Needs the OPENAI_API_KEY secret; without it every
+# match is alerted unscreened, as before. Capped per run to bound cost; jobs
+# over the cap are alerted unscreened.
+MAX_AI_SCREENS_PER_RUN = 40
 
 # Forget alerted jobs after this many days (keeps seen.json small).
 SEEN_RETENTION_DAYS = 21
@@ -612,22 +620,63 @@ def send_push(title: str, message: str, click_url: str = "", priority: str = "de
         return False
 
 
+AI_PRIORITY = {"APPLY": "high", "MAYBE": "default"}
+
+
 def notify_job(job: dict, tag: str, years) -> bool:
+    ai = job.get("ai")
+    if ai and ai.get("min_years") is not None:
+        years = ai["min_years"]
     exp = f"{years}+ yrs exp" if years is not None else "exp not stated"
     remote = " | Remote" if job.get("is_remote") else ""
     skills = job.get("skills") or []
     skill_line = (f"Skills matched ({len(skills)}): {', '.join(skills[:6])}"
                   if skills else "Skills: description not available")
-    message = (
-        f"Use: {job.get('resume', 'Data Analyst')} resume\n"
-        f"{job['company']}\n"
-        f"{job['location'] or 'Location not listed'}{remote}\n"
-        f"{TAG_LABEL.get(tag, tag)} | {exp}\n"
-        f"{skill_line}\n"
-        f"via {job['site']}"
-    )
-    priority = "high" if tag == "HIGH" else "default"
-    return send_push(job["title"], message, job["url"], priority=priority)
+    lines = []
+    if ai:
+        lines.append(f"AI: {ai['verdict']} - {ai['reason']}")
+    lines += [
+        f"Use: {job.get('resume', 'Data Analyst')} resume",
+        job["company"],
+        f"{job['location'] or 'Location not listed'}{remote}",
+        f"{TAG_LABEL.get(tag, tag)} | {exp}",
+    ]
+    if ai:
+        lines.append(f"Sponsorship in posting: {ai['sponsorship'] or 'not stated'}")
+        if ai.get("quote"):
+            lines.append(f'"{ai["quote"]}"')
+    lines += [skill_line, f"via {job['site']}"]
+    if ai:
+        priority = AI_PRIORITY.get(ai["verdict"], "default")
+    else:
+        priority = "high" if tag == "HIGH" else "default"
+    title = f"[{ai['verdict']}] {job['title']}" if ai else job["title"]
+    return send_push(title, "\n".join(lines), job["url"], priority=priority)
+
+
+def run_ai_screening(matches):
+    """Adds job["ai"] to each match (when screening works). Returns
+    (to_alert, skipped) lists of (key, job, tag, years)."""
+    if not ai_screen.enabled():
+        print("AI screening: off (no OPENAI_API_KEY)")
+        return matches, []
+    print(f"AI screening with {ai_screen.model_name()} "
+          f"(up to {MAX_AI_SCREENS_PER_RUN} jobs this run)")
+    to_alert, skipped = [], []
+    for i, m in enumerate(matches):
+        _, job, _, _ = m
+        result = ai_screen.screen_job(job) if i < MAX_AI_SCREENS_PER_RUN else None
+        if result:
+            job["ai"] = result
+            if result["resume"]:
+                job["resume"] = result["resume"]
+            print(f"    AI {result['verdict']}: {job['title']} | {job['company']} | "
+                  f"{result['sponsorship']} | {result['reason']}")
+        (skipped if result and result["verdict"] == "SKIP" else to_alert).append(m)
+    # APPLY first, then MAYBE, then unscreened
+    rank = {"APPLY": 0, "MAYBE": 1}
+    to_alert.sort(key=lambda m: rank.get((m[1].get("ai") or {}).get("verdict"), 2))
+    return to_alert, skipped
 
 
 # =============================================================================
@@ -680,6 +729,9 @@ def main() -> int:
               f"skills={len(job.get('skills') or [])} | {job['url']}")
 
     if args.dry_run:
+        if matches and ai_screen.enabled():
+            to_alert, skipped = run_ai_screening(matches)
+            print(f"AI result: {len(to_alert)} to alert, {len(skipped)} skipped")
         print("Dry run: nothing sent, nothing saved.")
         return 0
 
@@ -696,6 +748,8 @@ def main() -> int:
         save_state(state)
         return 0
 
+    matches, skipped = run_ai_screening(matches)
+
     sent = 0
     for key, job, tag, years in matches:
         if sent >= MAX_ALERTS_PER_RUN:
@@ -711,6 +765,16 @@ def main() -> int:
         lines = [f"- {j['title']} | {j['company']} | {j.get('resume')}"
                  for _, j, _, _ in matches[sent:sent + 15]]
         send_push(f"+{extra} more new analyst jobs", "\n".join(lines), tags="clipboard")
+
+    if skipped:
+        for key, *_ in skipped:
+            seen[key] = now
+        lines = [f"- {j['title']} | {j['company']}: {j['ai']['reason']}"
+                 for _, j, _, _ in skipped[:20]]
+        if len(skipped) > 20:
+            lines.append(f"... and {len(skipped) - 20} more")
+        send_push(f"AI skipped {len(skipped)} jobs", "\n".join(lines),
+                  priority="low", tags="wastebasket")
 
     save_seen(seen)
     save_state(state)
