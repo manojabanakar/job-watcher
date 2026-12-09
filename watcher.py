@@ -713,10 +713,19 @@ def md_cell(text) -> str:
     return str(text or "").replace("|", "/").replace("\n", " ").strip()
 
 
+def locations_text(job: dict, show: int = 3) -> str:
+    locs = job.get("locations") or ([job["location"]] if job.get("location") else [])
+    if not locs:
+        return "Not listed"
+    extra = len(locs) - show
+    return "; ".join(locs[:show]) + (f" (+{extra} more)" if extra > 0 else "")
+
+
 def shortlist_report(groups: dict, days: int, scanned: int, screened: int) -> str:
     lines = [f"# Job shortlist: last {days} day{'s' if days > 1 else ''}", "",
-             f"Scanned {scanned} postings. {screened} passed the keyword filters "
-             f"and were read by the AI.", ""]
+             f"Scanned {scanned} postings. {screened} unique roles passed the keyword "
+             f"filters and were read by the AI. Within each group, roles that offer "
+             f"sponsorship come first.", ""]
     for verdict in ["APPLY", "MAYBE", "UNSCREENED", "SKIP"]:
         rows = groups.get(verdict) or []
         if not rows:
@@ -729,13 +738,40 @@ def shortlist_report(groups: dict, days: int, scanned: int, screened: int) -> st
             yrs = ai.get("min_years")
             lines.append(
                 f"| {n} | [{md_cell(job['title'])}]({job['url']}) | {md_cell(job['company'])} | "
-                f"{md_cell(job['location'])} | {md_cell(job.get('resume'))} | "
+                f"{md_cell(locations_text(job))} | {md_cell(job.get('resume'))} | "
                 f"{md_cell(ai.get('sponsorship', 'not checked'))} | "
                 f"{'' if yrs is None else yrs} | {md_cell(ai.get('reason', ''))} |")
             if ai.get("quote"):
                 lines.append(f"| | | | | | | | _\"{md_cell(ai['quote'])}\"_ |")
         lines.append("")
     return "\n".join(lines)
+
+
+def role_key(company: str, title: str) -> str:
+    """Company + title, ignoring city, case and punctuation."""
+    t = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+    return f"{normalize_company(company)}|{t}"
+
+
+def sponsorship_offered(job: dict) -> bool:
+    ai = job.get("ai") or {}
+    return ai.get("sponsorship", "").lower() == "offered" or job.get("tag") == "HIGH"
+
+
+def shortlist_rank(job: dict):
+    """Within a verdict: sponsorship offered first, then not stated, then
+    the rest; known sponsors before unknown; then lower minimum years."""
+    ai = job.get("ai") or {}
+    spons = ai.get("sponsorship", "").lower()
+    if sponsorship_offered(job):
+        s = 0
+    elif spons in ("not stated", ""):
+        s = 1
+    else:
+        s = 2
+    tag_rank = {"HIGH": 0, "KNOWN": 1}.get(job.get("tag"), 2)
+    yrs = ai.get("min_years")
+    return (s, tag_rank, 99 if yrs is None else yrs)
 
 
 def run_shortlist(days: int, dry: bool = False) -> int:
@@ -748,23 +784,40 @@ def run_shortlist(days: int, dry: bool = False) -> int:
     jobs = scrape_all({}, fixed_hours=hours)
     print(f"Scraped {len(jobs)} postings")
 
-    matches, keys, reasons = [], set(), {}
+    # One entry per company + title: the same job posted in several cities is
+    # read by the AI once (saves credit) and listed once with all its cities.
+    by_role, reasons = {}, {}
     for job in jobs:
-        key = job_key(job["company"], job["title"], job["location"])
-        if key in keys:
-            continue
         keep, reason, tag, years = evaluate(job, sponsors)
         reasons[reason] = reasons.get(reason, 0) + 1
-        if keep:
-            keys.add(key)
-            matches.append((key, job, tag, years))
+        if not keep:
+            continue
+        rkey = role_key(job["company"], job["title"])
+        if rkey not in by_role:
+            job["locations"] = [job["location"]] if job["location"] else []
+            by_role[rkey] = (rkey, job, tag, years)
+            continue
+        _, kept, ktag, kyears = by_role[rkey]
+        if job["location"] and job["location"] not in kept["locations"]:
+            kept["locations"].append(job["location"])
+        if len(job["description"]) > len(kept["description"]):
+            # keep the fuller description (better AI read) and its link
+            for field in ("description", "url", "site", "skills", "resume"):
+                if field in job:
+                    kept[field] = job[field]
+        if tag == "HIGH":
+            by_role[rkey] = (rkey, kept, tag, kyears)
+    matches = list(by_role.values())
     print("Filter results: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
     print(f"Matches for AI: {len(matches)}")
 
     to_alert, skipped = run_ai_screening(matches, limit=MAX_AI_SCREENS_SHORTLIST)
     groups = {"APPLY": [], "MAYBE": [], "UNSCREENED": [], "SKIP": []}
-    for _, job, _, _ in to_alert + skipped:
+    for _, job, tag, _ in to_alert + skipped:
+        job["tag"] = tag
         groups[(job.get("ai") or {}).get("verdict", "UNSCREENED")].append(job)
+    for verdict in groups:
+        groups[verdict].sort(key=shortlist_rank)
 
     report = shortlist_report(groups, days, len(jobs), len(matches))
     print(report)
@@ -774,8 +827,11 @@ def run_shortlist(days: int, dry: bool = False) -> int:
             fh.write(report + "\n")
 
     counts = {k: len(v) for k, v in groups.items()}
-    title = (f"Shortlist ({days}d): {counts['APPLY']} APPLY, {counts['MAYBE']} MAYBE")
-    body = [f"APPLY: {j['title']} | {j['company']} | {j.get('resume')}"
+    offered = sum(1 for j in groups["APPLY"] if sponsorship_offered(j))
+    title = (f"Shortlist ({days}d): {counts['APPLY']} APPLY "
+             f"({offered} offer sponsorship), {counts['MAYBE']} MAYBE")
+    body = [f"APPLY{' [sponsors]' if sponsorship_offered(j) else ''}: "
+            f"{j['title']} | {j['company']} | {j.get('resume')}"
             for j in groups["APPLY"][:SHORTLIST_PUSH_LINES]]
     room = SHORTLIST_PUSH_LINES - len(body)
     body += [f"MAYBE: {j['title']} | {j['company']}" for j in groups["MAYBE"][:max(0, room)]]

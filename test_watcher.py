@@ -469,7 +469,7 @@ def test_shortlist_mode(tmp_path, monkeypatch):
     assert sorted(screened) == ["BI Analyst", "Business Analyst", "Data Analyst"]   # dup + 5yr not sent to AI
     assert len(pushes) == 1
     title, msg, url, prio = pushes[0]
-    assert title == "Shortlist (2d): 1 APPLY, 1 MAYBE" and prio == "high"
+    assert title == "Shortlist (2d): 1 APPLY (0 offer sponsorship), 1 MAYBE" and prio == "high"
     assert url == "https://github.com/me/job-watcher/actions/runs/42"
     assert msg.splitlines()[0].startswith("APPLY: Data Analyst | Capital One")
     report = summary.read_text()
@@ -507,6 +507,51 @@ def test_scrape_fixed_window_searches_all_terms(monkeypatch):
     assert all(c[2] == 24 for c in calls)
     assert all(c[3] == (w.RESULTS_MAX_LINKEDIN if c[0] == "linkedin" else w.RESULTS_MAX) for c in calls)
     assert state == {"last_searched": {"indeed|data analyst": "2026-12-09T10:00:00+00:00"}}   # unchanged
+
+
+def test_shortlist_dedupes_cities_and_ranks_sponsorship(tmp_path, monkeypatch):
+    import ai_screen as a
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"drw", "acme", "capital one"})
+    jobs = [make_job("Data Analyst, Exploration", "DRW", "SQL", location="Chicago, IL"),
+            make_job("Data Analyst - Exploration", "DRW Trading", "SQL Python longer description", location="New York, NY"),
+            make_job("Data Analyst", "Acme", "SQL", location="Austin, TX"),
+            make_job("Data Analyst", "Capital One", "SQL", location="McLean, VA")]
+    jobs[1]["company"] = "DRW"   # same company name as posted twice
+    monkeypatch.setattr(w, "scrape_all", lambda state=None, now=None, fixed_hours=None: jobs)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    spons = {"DRW": "not stated", "Acme": "offered", "Capital One": "not stated"}
+    years = {"DRW": 2, "Acme": 3, "Capital One": 1}
+    screened = []
+
+    def fake_screen(job, **k):
+        screened.append((job["company"], job["description"]))
+        return a.parse_result(json.dumps({"verdict": "APPLY", "sponsorship": spons[job["company"]],
+                                          "min_years": years[job["company"]], "resume": "Data Analyst",
+                                          "reason": "ok", "quote": ""}))
+    monkeypatch.setattr(a, "screen_job", fake_screen)
+    pushes = []
+    monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
+                        pushes.append((title, msg)) or True)
+    summary = tmp_path / "s.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    w.run_shortlist(1)
+    # DRW read once, using the fuller description
+    assert [c for c in screened if c[0] == "DRW"] == [("DRW", "SQL Python longer description")]
+    assert len(screened) == 3
+    title, msg = pushes[0]
+    assert title == "Shortlist (1d): 3 APPLY (1 offer sponsorship), 0 MAYBE"
+    lines = msg.splitlines()
+    assert lines[0] == "APPLY [sponsors]: Data Analyst | Acme | Data Analyst"   # offered first
+    assert lines[1].startswith("APPLY: Data Analyst | Capital One")            # then known, fewer years
+    assert lines[2].startswith("APPLY: Data Analyst, Exploration | DRW")
+    report = summary.read_text()
+    assert "Chicago, IL; New York, NY" in report
+
+
+def test_role_key_ignores_case_punctuation_city():
+    assert w.role_key("DRW Trading Group, LLC", "Data Analyst, Exploration") == \
+        w.role_key("drw trading group", "Data Analyst - Exploration")
+    assert w.role_key("DRW", "Data Analyst") != w.role_key("DRW", "Senior Data Analyst")
 
 if __name__ == "__main__":
     import pytest
