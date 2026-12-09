@@ -431,6 +431,7 @@ def test_alerts_do_not_use_ai_by_default(tmp_path, monkeypatch):
 
 def test_shortlist_mode(tmp_path, monkeypatch):
     import ai_screen as a
+    monkeypatch.setattr(w, "SHORTLISTED_FILE", tmp_path / "shortlisted.json")
     seen_before = (tmp_path / "seen.json")
     monkeypatch.setattr(w, "SEEN_FILE", seen_before)
     monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state.json")
@@ -469,16 +470,19 @@ def test_shortlist_mode(tmp_path, monkeypatch):
     assert sorted(screened) == ["BI Analyst", "Business Analyst", "Data Analyst"]   # dup + 5yr not sent to AI
     assert len(pushes) == 1
     title, msg, url, prio = pushes[0]
-    assert title == "Shortlist (2d): 1 APPLY (0 offer sponsorship), 1 MAYBE" and prio == "high"
+    assert title == "Shortlist (2d): 1 new APPLY (0 offer sponsorship), 1 MAYBE" and prio == "high"
     assert url == "https://github.com/me/job-watcher/actions/runs/42"
     assert msg.splitlines()[0].startswith("APPLY: Data Analyst | Capital One")
     report = summary.read_text()
     assert "## APPLY (1)" in report and "## MAYBE (1)" in report and "## SKIP (1)" in report
     assert "We sponsor / H-1B" in report          # pipe in quote cannot break the table
-    assert not seen_before.exists() and not (tmp_path / "state.json").exists()   # saves nothing
+    assert not seen_before.exists() and not (tmp_path / "state.json").exists()   # alerts' files untouched
+    shown = json.loads((tmp_path / "shortlisted.json").read_text())
+    assert {v["verdict"] for v in shown.values()} == {"APPLY", "MAYBE", "SKIP"} and len(shown) == 3
 
 
-def test_shortlist_days_clamped(monkeypatch):
+def test_shortlist_days_clamped(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "SHORTLISTED_FILE", tmp_path / "shortlisted.json")
     got = {}
     monkeypatch.setattr(w, "load_sponsors", lambda: set())
     monkeypatch.setattr(w, "scrape_all", lambda state=None, now=None, fixed_hours=None: got.setdefault("h", fixed_hours) and [])
@@ -511,6 +515,7 @@ def test_scrape_fixed_window_searches_all_terms(monkeypatch):
 
 def test_shortlist_dedupes_cities_and_ranks_sponsorship(tmp_path, monkeypatch):
     import ai_screen as a
+    monkeypatch.setattr(w, "SHORTLISTED_FILE", tmp_path / "shortlisted.json")
     monkeypatch.setattr(w, "load_sponsors", lambda: {"drw", "acme", "capital one"})
     jobs = [make_job("Data Analyst, Exploration", "DRW", "SQL", location="Chicago, IL"),
             make_job("Data Analyst - Exploration", "DRW Trading", "SQL Python longer description", location="New York, NY"),
@@ -539,7 +544,7 @@ def test_shortlist_dedupes_cities_and_ranks_sponsorship(tmp_path, monkeypatch):
     assert [c for c in screened if c[0] == "DRW"] == [("DRW", "SQL Python longer description")]
     assert len(screened) == 3
     title, msg = pushes[0]
-    assert title == "Shortlist (1d): 3 APPLY (1 offer sponsorship), 0 MAYBE"
+    assert title == "Shortlist (1d): 3 new APPLY (1 offer sponsorship), 0 MAYBE"
     lines = msg.splitlines()
     assert lines[0] == "APPLY [sponsors]: Data Analyst | Acme | Data Analyst"   # offered first
     assert lines[1].startswith("APPLY: Data Analyst | Capital One")            # then known, fewer years
@@ -552,6 +557,57 @@ def test_role_key_ignores_case_punctuation_city():
     assert w.role_key("DRW Trading Group, LLC", "Data Analyst, Exploration") == \
         w.role_key("drw trading group", "Data Analyst - Exploration")
     assert w.role_key("DRW", "Data Analyst") != w.role_key("DRW", "Senior Data Analyst")
+
+
+def test_shortlist_skips_roles_already_shown(tmp_path, monkeypatch):
+    import ai_screen as a
+    from datetime import datetime, timezone, timedelta
+    sl = tmp_path / "shortlisted.json"
+    monkeypatch.setattr(w, "SHORTLISTED_FILE", sl)
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"capital one", "acme"})
+    jobs = [make_job("Data Analyst", "Capital One", "SQL"), make_job("BI Analyst", "Acme", "Power BI")]
+    monkeypatch.setattr(w, "scrape_all", lambda state=None, now=None, fixed_hours=None: jobs)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    screened = []
+    monkeypatch.setattr(a, "screen_job", lambda job, **k: screened.append(job["title"]) or a.parse_result(
+        '{"verdict":"APPLY","sponsorship":"not stated","reason":"ok"}'))
+    pushes = []
+    monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
+                        pushes.append((title, msg)) or True)
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    recent = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    sl.write_text(json.dumps({w.role_key("Capital One", "Data Analyst"): {"at": recent, "verdict": "APPLY"},
+                              "old|role": {"at": old, "verdict": "SKIP"}}))
+    w.run_shortlist(1)
+    assert screened == ["BI Analyst"]                       # repeat not re-read by AI
+    assert pushes[0][0] == "Shortlist (1d): 1 new APPLY (0 offer sponsorship), 0 MAYBE"
+    saved = json.loads(sl.read_text())
+    assert "old|role" not in saved and len(saved) == 2      # old entry expired, new one added
+    # Second run: nothing new
+    screened.clear(); pushes.clear()
+    w.run_shortlist(1)
+    assert screened == []
+    assert pushes[0][1].startswith("No new roles since your last shortlist (2 already shown)")
+
+
+def test_shortlist_dry_run_saves_nothing(tmp_path, monkeypatch):
+    sl = tmp_path / "shortlisted.json"
+    monkeypatch.setattr(w, "SHORTLISTED_FILE", sl)
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"capital one"})
+    monkeypatch.setattr(w, "scrape_all", lambda state=None, now=None, fixed_hours=None: [make_job("Data Analyst", "Capital One", "SQL")])
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    w.run_shortlist(1, dry=True)
+    assert not sl.exists()
+
+
+def test_merge_shortlisted():
+    import merge_state as m
+    base = {"a": {"at": "2026-12-09T10:00:00+00:00", "verdict": "APPLY"},
+            "b": {"at": "2026-12-09T12:00:00+00:00", "verdict": "SKIP"}}
+    ours = {"b": {"at": "2026-12-09T11:00:00+00:00", "verdict": "APPLY"},
+            "c": {"at": "2026-12-09T13:00:00+00:00", "verdict": "MAYBE"}}
+    out = m.merge_shortlisted(base, ours)
+    assert out["a"]["verdict"] == "APPLY" and out["b"]["verdict"] == "SKIP" and out["c"]["verdict"] == "MAYBE"
 
 if __name__ == "__main__":
     import pytest

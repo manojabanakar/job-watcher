@@ -291,6 +291,10 @@ SEEN_RETENTION_DAYS = 21
 ROOT = Path(__file__).resolve().parent
 SEEN_FILE = ROOT / "seen.json"
 STATE_FILE = ROOT / "state.json"
+# Roles already shown in a Shortlist, so the next Shortlist lists only new
+# ones and does not pay the AI to read them again.
+SHORTLISTED_FILE = ROOT / "shortlisted.json"
+SHORTLISTED_RETENTION_DAYS = 14
 SPONSORS_FILE = ROOT / "sponsors.txt"
 
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
@@ -437,6 +441,30 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+
+
+def load_shortlisted() -> dict:
+    """{role_key: {"at": iso time, "verdict": ...}} within the retention window."""
+    if not SHORTLISTED_FILE.exists():
+        return {}
+    try:
+        data = json.loads(SHORTLISTED_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        print("WARNING: shortlisted.json unreadable, starting fresh")
+        return {}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=SHORTLISTED_RETENTION_DAYS)
+    kept = {}
+    for key, entry in data.items():
+        try:
+            if datetime.fromisoformat(entry["at"]) >= cutoff:
+                kept[key] = entry
+        except (KeyError, TypeError, ValueError):
+            continue
+    return kept
+
+
+def save_shortlisted(data: dict) -> None:
+    SHORTLISTED_FILE.write_text(json.dumps(data, indent=0, sort_keys=True), encoding="utf-8")
 
 
 def load_seen() -> dict:
@@ -721,11 +749,15 @@ def locations_text(job: dict, show: int = 3) -> str:
     return "; ".join(locs[:show]) + (f" (+{extra} more)" if extra > 0 else "")
 
 
-def shortlist_report(groups: dict, days: int, scanned: int, screened: int) -> str:
+def shortlist_report(groups: dict, days: int, scanned: int, screened: int,
+                     repeats: int = 0) -> str:
     lines = [f"# Job shortlist: last {days} day{'s' if days > 1 else ''}", "",
              f"Scanned {scanned} postings. {screened} unique roles passed the keyword "
              f"filters and were read by the AI. Within each group, roles that offer "
              f"sponsorship come first.", ""]
+    if repeats:
+        lines += [f"{repeats} roles already shown in an earlier shortlist "
+                  f"(last {SHORTLISTED_RETENTION_DAYS} days) were left out.", ""]
     for verdict in ["APPLY", "MAYBE", "UNSCREENED", "SKIP"]:
         rows = groups.get(verdict) or []
         if not rows:
@@ -776,7 +808,8 @@ def shortlist_rank(job: dict):
 
 def run_shortlist(days: int, dry: bool = False) -> int:
     """Search the last `days` days, keyword-filter, AI-screen, and send one
-    ranked list. Ignores which jobs were already alerted; saves nothing."""
+    ranked list. Roles shown in an earlier Shortlist (shortlisted.json) are
+    left out; the automatic alerts' seen.json is not used or changed."""
     days = max(1, min(2, int(days)))
     hours = 24 * days
     sponsors = load_sponsors()
@@ -807,9 +840,11 @@ def run_shortlist(days: int, dry: bool = False) -> int:
                     kept[field] = job[field]
         if tag == "HIGH":
             by_role[rkey] = (rkey, kept, tag, kyears)
-    matches = list(by_role.values())
+    shown = load_shortlisted()
+    matches = [m for k, m in by_role.items() if k not in shown]
+    repeats = len(by_role) - len(matches)
     print("Filter results: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
-    print(f"Matches for AI: {len(matches)}")
+    print(f"Matches for AI: {len(matches)} new ({repeats} already shown in earlier shortlists)")
 
     to_alert, skipped = run_ai_screening(matches, limit=MAX_AI_SCREENS_SHORTLIST)
     groups = {"APPLY": [], "MAYBE": [], "UNSCREENED": [], "SKIP": []}
@@ -819,7 +854,13 @@ def run_shortlist(days: int, dry: bool = False) -> int:
     for verdict in groups:
         groups[verdict].sort(key=shortlist_rank)
 
-    report = shortlist_report(groups, days, len(jobs), len(matches))
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for _, job, _, _ in to_alert + skipped:
+        verdict = (job.get("ai") or {}).get("verdict")
+        if verdict:   # unscreened (over the AI cap) roles get checked next time
+            shown[role_key(job["company"], job["title"])] = {"at": now_iso, "verdict": verdict}
+
+    report = shortlist_report(groups, days, len(jobs), len(matches), repeats)
     print(report)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -828,7 +869,7 @@ def run_shortlist(days: int, dry: bool = False) -> int:
 
     counts = {k: len(v) for k, v in groups.items()}
     offered = sum(1 for j in groups["APPLY"] if sponsorship_offered(j))
-    title = (f"Shortlist ({days}d): {counts['APPLY']} APPLY "
+    title = (f"Shortlist ({days}d): {counts['APPLY']} new APPLY "
              f"({offered} offer sponsorship), {counts['MAYBE']} MAYBE")
     body = [f"APPLY{' [sponsors]' if sponsorship_offered(j) else ''}: "
             f"{j['title']} | {j['company']} | {j.get('resume')}"
@@ -837,10 +878,14 @@ def run_shortlist(days: int, dry: bool = False) -> int:
     body += [f"MAYBE: {j['title']} | {j['company']}" for j in groups["MAYBE"][:max(0, room)]]
     if counts["UNSCREENED"]:
         body.append(f"{counts['UNSCREENED']} not checked by AI (see full list)")
-    body.append("Tap for the full list with links.")
-    if dry:
-        print("Dry run: shortlist push not sent.")
+    if not matches:
+        body = [f"No new roles since your last shortlist ({repeats} already shown)."]
     else:
+        body.append("Tap for the full list with links.")
+    if dry:
+        print("Dry run: shortlist push not sent, nothing saved.")
+    else:
+        save_shortlisted(shown)
         send_push(title, "\n".join(body), run_url(), priority="high", tags="memo")
     return 0
 

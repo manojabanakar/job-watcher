@@ -67,7 +67,7 @@ jobs:
           fi
 
       - name: Save seen jobs
-        if: ${{ github.event_name == 'schedule' || github.event.inputs.mode == 'normal' }}
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.mode == 'normal' || github.event.inputs.mode == 'shortlist' }}
         run: |
           git config user.name "job-watcher-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -76,16 +76,17 @@ jobs:
           mkdir -p /tmp/ours
           cp seen.json /tmp/ours/seen.json
           [ -f state.json ] && cp state.json /tmp/ours/state.json || echo '{}' > /tmp/ours/state.json
+          [ -f shortlisted.json ] && cp shortlisted.json /tmp/ours/shortlisted.json || echo '{}' > /tmp/ours/shortlisted.json
           for attempt in 1 2 3 4 5; do
             git fetch -q origin main
             git reset -q --hard origin/main
-            python merge_state.py /tmp/ours/seen.json /tmp/ours/state.json
-            git add seen.json state.json
+            python merge_state.py /tmp/ours/seen.json /tmp/ours/state.json /tmp/ours/shortlisted.json
+            git add seen.json state.json shortlisted.json
             if git diff --cached --quiet; then
               echo "Nothing new to save."
               exit 0
             fi
-            git commit -q -m "Update seen jobs and search times [skip ci]"
+            git commit -q -m "Update seen jobs, search times and shortlist [skip ci]"
             if git push -q origin HEAD:main; then
               echo "Saved on attempt $attempt."
               exit 0

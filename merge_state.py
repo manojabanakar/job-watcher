@@ -7,11 +7,12 @@ a conflict. This script merges instead:
 
 - seen.json:  union of both; for a job in both, the later timestamp wins.
 - state.json: last_searched per site+term; the later timestamp wins.
+- shortlisted.json (optional third file): union of roles shown in
+  shortlists; for a role in both, the entry with the later "at" wins.
 
 Usage (from the workflow):
-    python merge_state.py <our_seen.json> <our_state.json>
-The repo's seen.json and state.json (already reset to origin/main) are
-updated in place.
+    python merge_state.py <our_seen.json> <our_state.json> [<our_shortlisted.json>]
+The repo's files (already reset to origin/main) are updated in place.
 """
 
 import json
@@ -57,8 +58,17 @@ def merge_state(base: dict, ours: dict) -> dict:
     return merged
 
 
+def merge_shortlisted(base: dict, ours: dict) -> dict:
+    merged = dict(base)
+    for key, entry in ours.items():
+        old = merged.get(key)
+        if not isinstance(old, dict) or later(old.get("at"), entry.get("at")) == entry.get("at"):
+            merged[key] = entry
+    return merged
+
+
 def main(argv) -> int:
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__)
         return 1
     our_seen, our_state = load(Path(argv[1])), load(Path(argv[2]))
@@ -69,6 +79,11 @@ def main(argv) -> int:
 
     seen_path.write_text(json.dumps(seen, indent=0, sort_keys=True), encoding="utf-8")
     state_path.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+    if len(argv) == 4:
+        short_path = ROOT / "shortlisted.json"
+        short = merge_shortlisted(load(short_path), load(Path(argv[3])))
+        short_path.write_text(json.dumps(short, indent=0, sort_keys=True), encoding="utf-8")
+        print(f"Merged: shortlisted roles={len(short)}")
     print(f"Merged: seen={len(seen)} jobs, searches tracked={len(state['last_searched'])}")
     return 0
 
