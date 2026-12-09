@@ -7,23 +7,31 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "normal = real run, test = send one test push, dry = print only"
+        description: "shortlist = AI-checked list to apply from, normal = real run, test = one test push, dry = print only"
         required: true
-        default: normal
+        default: shortlist
         type: choice
-        options: [normal, test, dry]
+        options: [shortlist, normal, test, dry]
+      days:
+        description: "Shortlist only: look back 1 or 2 days"
+        required: false
+        default: "1"
+        type: choice
+        options: ["1", "2"]
 
 permissions:
   contents: write   # needed to save seen.json back to the repo
 
 concurrency:
-  group: job-watcher
+  # Shortlist runs get their own lane: they save nothing, and a queued
+  # shortlist must not be replaced by the next 15-minute cron run.
+  group: ${{ github.event.inputs.mode == 'shortlist' && 'job-watcher-shortlist' || 'job-watcher' }}
   cancel-in-progress: false
 
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Check out repo
         uses: actions/checkout@v5
@@ -48,7 +56,9 @@ jobs:
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
         run: |
           MODE="${{ github.event.inputs.mode || 'normal' }}"
-          if [ "$MODE" = "test" ]; then
+          if [ "$MODE" = "shortlist" ]; then
+            python watcher.py --shortlist "${{ github.event.inputs.days || '1' }}"
+          elif [ "$MODE" = "test" ]; then
             python watcher.py --test-notify
           elif [ "$MODE" = "dry" ]; then
             python watcher.py --dry-run

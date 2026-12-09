@@ -107,6 +107,20 @@ Manual alternative: download CSVs from
 https://www.uscis.gov/tools/reports-and-studies/h-1b-employer-data-hub into a
 `uscis_data` folder, run `python build_sponsors.py`, then commit `sponsors.txt`.
 
+## Shortlist: AI-checked list when you want to apply
+
+Actions > Job Watcher > Run workflow > mode `shortlist`, days `1` or `2`.
+It searches every term on every site over that window, applies the keyword
+filters, lets the AI read the remaining postings, and sends one push:
+"Shortlist (1d): X APPLY, Y MAYBE". Tap it for the full table with links,
+resume, sponsorship sentence and reason (the run's Summary page).
+It ignores which jobs were already alerted and saves nothing. A run takes
+about 15 to 30 minutes and uses a few cents of OpenAI credit
+(`MAX_AI_SCREENS_SHORTLIST` caps it at 120 jobs).
+
+The automatic 15 minute alerts do not use the AI (`AI_IN_ALERTS = False`),
+so they cost nothing.
+
 ## AI screening (OpenAI)
 
 After the keyword filters, `ai_screen.py` sends each matching job's

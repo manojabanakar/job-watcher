@@ -271,6 +271,16 @@ MAX_ALERTS_PER_RUN = 10
 # over the cap are alerted unscreened.
 MAX_AI_SCREENS_PER_RUN = 40
 
+# Use AI on the automatic 15-minute alerts? Off to save OpenAI credit: the
+# automatic runs use keyword filters only, and AI is used only when you start
+# a Shortlist run by hand (mode "shortlist").
+AI_IN_ALERTS = False
+
+# Shortlist mode: how many matching jobs the AI may read in one run (cost cap,
+# roughly a few cents per 100 jobs) and how many to list in the phone push.
+MAX_AI_SCREENS_SHORTLIST = 120
+SHORTLIST_PUSH_LINES = 15
+
 # Forget alerted jobs after this many days (keeps seen.json small).
 SEEN_RETENTION_DAYS = 21
 
@@ -455,9 +465,10 @@ def save_seen(seen: dict) -> None:
 # SCRAPING
 # =============================================================================
 
-def scrape_all(state=None, now=None):
+def scrape_all(state=None, now=None, fixed_hours=None):
     """Returns list of job dicts. Each site runs separately so one failure
-    does not stop the others."""
+    does not stop the others. With fixed_hours (Shortlist mode) every term is
+    searched on every site over that window, and state.json is not changed."""
     from jobspy import scrape_jobs  # imported here so tests run without it
 
     import time
@@ -471,13 +482,21 @@ def scrape_all(state=None, now=None):
     state = state if state is not None else {}
     now = now or datetime.now(timezone.utc)
     last = state.setdefault("last_searched", {})
-    li_terms = set(linkedin_terms_this_run(state))
+    if fixed_hours:
+        last = {}                     # do not touch saved search times
+        li_terms = set(SEARCH_TERMS)  # one-off run: search everything
+    else:
+        li_terms = set(linkedin_terms_this_run(state))
     print(f"  LinkedIn terms this run: {sorted(li_terms)}")
     for term in SEARCH_TERMS:
         for site in SITES:
             if site == "linkedin" and term not in li_terms:
                 continue
-            hours, results = window_for(site, term, state, now)
+            if fixed_hours:
+                hours = fixed_hours
+                results = RESULTS_MAX_LINKEDIN if site == "linkedin" else RESULTS_MAX
+            else:
+                hours, results = window_for(site, term, state, now)
             kwargs = dict(
                 site_name=[site],
                 search_term=term,
@@ -654,18 +673,19 @@ def notify_job(job: dict, tag: str, years) -> bool:
     return send_push(title, "\n".join(lines), job["url"], priority=priority)
 
 
-def run_ai_screening(matches):
+def run_ai_screening(matches, limit=None):
     """Adds job["ai"] to each match (when screening works). Returns
     (to_alert, skipped) lists of (key, job, tag, years)."""
+    limit = MAX_AI_SCREENS_PER_RUN if limit is None else limit
     if not ai_screen.enabled():
         print("AI screening: off (no OPENAI_API_KEY)")
         return matches, []
     print(f"AI screening with {ai_screen.model_name()} "
-          f"(up to {MAX_AI_SCREENS_PER_RUN} jobs this run)")
+          f"(up to {limit} jobs this run)")
     to_alert, skipped = [], []
     for i, m in enumerate(matches):
         _, job, _, _ = m
-        result = ai_screen.screen_job(job) if i < MAX_AI_SCREENS_PER_RUN else None
+        result = ai_screen.screen_job(job) if i < limit else None
         if result:
             job["ai"] = result
             if result["resume"]:
@@ -680,6 +700,96 @@ def run_ai_screening(matches):
 
 
 # =============================================================================
+# SHORTLIST (run by hand when you want to apply)
+# =============================================================================
+
+def run_url() -> str:
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repo, run_id = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
+    return f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else ""
+
+
+def md_cell(text) -> str:
+    return str(text or "").replace("|", "/").replace("\n", " ").strip()
+
+
+def shortlist_report(groups: dict, days: int, scanned: int, screened: int) -> str:
+    lines = [f"# Job shortlist: last {days} day{'s' if days > 1 else ''}", "",
+             f"Scanned {scanned} postings. {screened} passed the keyword filters "
+             f"and were read by the AI.", ""]
+    for verdict in ["APPLY", "MAYBE", "UNSCREENED", "SKIP"]:
+        rows = groups.get(verdict) or []
+        if not rows:
+            continue
+        lines += [f"## {verdict} ({len(rows)})", "",
+                  "| # | Job | Company | Location | Resume | Sponsorship | Min yrs | Why |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for n, job in enumerate(rows, 1):
+            ai = job.get("ai") or {}
+            yrs = ai.get("min_years")
+            lines.append(
+                f"| {n} | [{md_cell(job['title'])}]({job['url']}) | {md_cell(job['company'])} | "
+                f"{md_cell(job['location'])} | {md_cell(job.get('resume'))} | "
+                f"{md_cell(ai.get('sponsorship', 'not checked'))} | "
+                f"{'' if yrs is None else yrs} | {md_cell(ai.get('reason', ''))} |")
+            if ai.get("quote"):
+                lines.append(f"| | | | | | | | _\"{md_cell(ai['quote'])}\"_ |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_shortlist(days: int, dry: bool = False) -> int:
+    """Search the last `days` days, keyword-filter, AI-screen, and send one
+    ranked list. Ignores which jobs were already alerted; saves nothing."""
+    days = max(1, min(2, int(days)))
+    hours = 24 * days
+    sponsors = load_sponsors()
+    print(f"Shortlist: last {days} day(s) | sponsors loaded: {len(sponsors)}")
+    jobs = scrape_all({}, fixed_hours=hours)
+    print(f"Scraped {len(jobs)} postings")
+
+    matches, keys, reasons = [], set(), {}
+    for job in jobs:
+        key = job_key(job["company"], job["title"], job["location"])
+        if key in keys:
+            continue
+        keep, reason, tag, years = evaluate(job, sponsors)
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if keep:
+            keys.add(key)
+            matches.append((key, job, tag, years))
+    print("Filter results: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+    print(f"Matches for AI: {len(matches)}")
+
+    to_alert, skipped = run_ai_screening(matches, limit=MAX_AI_SCREENS_SHORTLIST)
+    groups = {"APPLY": [], "MAYBE": [], "UNSCREENED": [], "SKIP": []}
+    for _, job, _, _ in to_alert + skipped:
+        groups[(job.get("ai") or {}).get("verdict", "UNSCREENED")].append(job)
+
+    report = shortlist_report(groups, days, len(jobs), len(matches))
+    print(report)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(report + "\n")
+
+    counts = {k: len(v) for k, v in groups.items()}
+    title = (f"Shortlist ({days}d): {counts['APPLY']} APPLY, {counts['MAYBE']} MAYBE")
+    body = [f"APPLY: {j['title']} | {j['company']} | {j.get('resume')}"
+            for j in groups["APPLY"][:SHORTLIST_PUSH_LINES]]
+    room = SHORTLIST_PUSH_LINES - len(body)
+    body += [f"MAYBE: {j['title']} | {j['company']}" for j in groups["MAYBE"][:max(0, room)]]
+    if counts["UNSCREENED"]:
+        body.append(f"{counts['UNSCREENED']} not checked by AI (see full list)")
+    body.append("Tap for the full list with links.")
+    if dry:
+        print("Dry run: shortlist push not sent.")
+    else:
+        send_push(title, "\n".join(body), run_url(), priority="high", tags="memo")
+    return 0
+
+
+# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -687,7 +797,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="print matches only")
     parser.add_argument("--test-notify", action="store_true", help="send one test push")
+    parser.add_argument("--shortlist", type=int, metavar="DAYS",
+                        help="AI-checked list of matches from the last 1 or 2 days")
     args = parser.parse_args()
+
+    if args.shortlist:
+        return run_shortlist(args.shortlist, dry=args.dry_run)
 
     if args.test_notify:
         ok = send_push("Job Watcher test", "If you see this, alerts are working.",
@@ -729,7 +844,7 @@ def main() -> int:
               f"skills={len(job.get('skills') or [])} | {job['url']}")
 
     if args.dry_run:
-        if matches and ai_screen.enabled():
+        if matches and AI_IN_ALERTS and ai_screen.enabled():
             to_alert, skipped = run_ai_screening(matches)
             print(f"AI result: {len(to_alert)} to alert, {len(skipped)} skipped")
         print("Dry run: nothing sent, nothing saved.")
@@ -748,7 +863,10 @@ def main() -> int:
         save_state(state)
         return 0
 
-    matches, skipped = run_ai_screening(matches)
+    if AI_IN_ALERTS:
+        matches, skipped = run_ai_screening(matches)
+    else:
+        skipped = []
 
     sent = 0
     for key, job, tag, years in matches:

@@ -347,6 +347,7 @@ def test_ai_flow_alerts_and_skip_summary(tmp_path, monkeypatch):
                                "resume": "Business Intelligence Analyst", "reason": "needs Secret clearance",
                                "quote": "Active Secret clearance required."}}
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(w, "AI_IN_ALERTS", True)
     monkeypatch.setattr(a, "screen_job", lambda job, **k: a.parse_result(json.dumps(verdicts[job["title"]])))
     pushes = []
     monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
@@ -407,6 +408,105 @@ def test_ai_model_and_json_mode_fallback(monkeypatch):
     sess = _ScriptedSession({})
     assert a.screen_job({"title": "x"}, session=sess) is None
     assert sess.calls == [("my-model", True)]
+
+
+def test_alerts_do_not_use_ai_by_default(tmp_path, monkeypatch):
+    import ai_screen as a
+    assert w.AI_IN_ALERTS is False
+    monkeypatch.setattr(w, "SEEN_FILE", tmp_path / "seen.json")
+    monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state.json")
+    (tmp_path / "seen.json").write_text(json.dumps({"old": "2026-12-09T10:00:00+00:00"}))
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"capital one"})
+    monkeypatch.setattr(w, "scrape_all", lambda *a_, **k: [make_job("Data Analyst", "Capital One", "2 years")])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    calls = []
+    monkeypatch.setattr(a, "screen_job", lambda job, **k: calls.append(job) or None)
+    pushes = []
+    monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
+                        pushes.append(title) or True)
+    monkeypatch.setattr("sys.argv", ["watcher.py"])
+    assert w.main() == 0
+    assert calls == [] and pushes == ["Data Analyst"]
+
+
+def test_shortlist_mode(tmp_path, monkeypatch):
+    import ai_screen as a
+    seen_before = (tmp_path / "seen.json")
+    monkeypatch.setattr(w, "SEEN_FILE", seen_before)
+    monkeypatch.setattr(w, "STATE_FILE", tmp_path / "state.json")
+    monkeypatch.setattr(w, "load_sponsors", lambda: {"capital one"})
+    got = {}
+
+    def fake_scrape(state=None, now=None, fixed_hours=None):
+        got["hours"] = fixed_hours
+        return [make_job("Data Analyst", "Capital One", "2 years SQL"),
+                make_job("Data Analyst", "Capital One", "2 years SQL"),        # duplicate
+                make_job("Business Analyst", "Capital One", "2 years"),
+                make_job("BI Analyst", "Capital One", "Power BI"),
+                make_job("Data Analyst", "Capital One", "5+ years of experience required", location="Austin, TX")]
+    monkeypatch.setattr(w, "scrape_all", fake_scrape)
+    verdicts = {"Data Analyst": "APPLY", "Business Analyst": "SKIP", "BI Analyst": "MAYBE"}
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    screened = []
+
+    def fake_screen(job, **k):
+        screened.append(job["title"])
+        v = verdicts[job["title"]]
+        return a.parse_result(json.dumps({"verdict": v, "sponsorship": "not stated", "min_years": 2,
+                                          "resume": "Data Analyst", "reason": f"{v} reason",
+                                          "quote": "We sponsor | H-1B" if v == "APPLY" else ""}))
+    monkeypatch.setattr(a, "screen_job", fake_screen)
+    pushes = []
+    monkeypatch.setattr(w, "send_push", lambda title, msg, click_url="", priority="default", tags="":
+                        pushes.append((title, msg, click_url, priority)) or True)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "me/job-watcher")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    monkeypatch.setattr("sys.argv", ["watcher.py", "--shortlist", "2"])
+    assert w.main() == 0
+    assert got["hours"] == 48
+    assert sorted(screened) == ["BI Analyst", "Business Analyst", "Data Analyst"]   # dup + 5yr not sent to AI
+    assert len(pushes) == 1
+    title, msg, url, prio = pushes[0]
+    assert title == "Shortlist (2d): 1 APPLY, 1 MAYBE" and prio == "high"
+    assert url == "https://github.com/me/job-watcher/actions/runs/42"
+    assert msg.splitlines()[0].startswith("APPLY: Data Analyst | Capital One")
+    report = summary.read_text()
+    assert "## APPLY (1)" in report and "## MAYBE (1)" in report and "## SKIP (1)" in report
+    assert "We sponsor / H-1B" in report          # pipe in quote cannot break the table
+    assert not seen_before.exists() and not (tmp_path / "state.json").exists()   # saves nothing
+
+
+def test_shortlist_days_clamped(monkeypatch):
+    got = {}
+    monkeypatch.setattr(w, "load_sponsors", lambda: set())
+    monkeypatch.setattr(w, "scrape_all", lambda state=None, now=None, fixed_hours=None: got.setdefault("h", fixed_hours) and [])
+    monkeypatch.setattr(w, "send_push", lambda *a_, **k: True)
+    w.run_shortlist(5)
+    assert got["h"] == 48
+
+
+def test_scrape_fixed_window_searches_all_terms(monkeypatch):
+    import sys, types
+    import pandas as pd
+    calls = []
+
+    def fake_scrape(**kw):
+        calls.append((kw["site_name"][0], kw["search_term"], kw["hours_old"], kw["results_wanted"]))
+        return pd.DataFrame([])
+
+    monkeypatch.setitem(sys.modules, "jobspy", types.SimpleNamespace(scrape_jobs=fake_scrape))
+    monkeypatch.setattr(w, "SITES", ["indeed", "linkedin"])
+    import time
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    state = {"last_searched": {"indeed|data analyst": "2026-12-09T10:00:00+00:00"}}
+    w.scrape_all(state, fixed_hours=24)
+    li = [c for c in calls if c[0] == "linkedin"]
+    assert len(li) == len(w.SEARCH_TERMS)
+    assert all(c[2] == 24 for c in calls)
+    assert all(c[3] == (w.RESULTS_MAX_LINKEDIN if c[0] == "linkedin" else w.RESULTS_MAX) for c in calls)
+    assert state == {"last_searched": {"indeed|data analyst": "2026-12-09T10:00:00+00:00"}}   # unchanged
 
 if __name__ == "__main__":
     import pytest
