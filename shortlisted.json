@@ -47,6 +47,10 @@
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "APPLY"
 },
+"archwell health|data analyst risk adjustment": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
+},
 "astor and sanders|junior gis specialist technician": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "APPLY"
@@ -54,6 +58,10 @@
 "astor and sanders|senior gis specialist technician": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "SKIP"
+},
+"baptist health|business intelligence analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
 },
 "berry appleman and leiden|senior business analyst forecasting business strategy": {
 "at": "2026-12-10T22:12:34+00:00",
@@ -78,6 +86,10 @@
 "cambridge systematics|gis specialist": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "SKIP"
+},
+"campos epc|data analyst ii": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
 },
 "capgemini|business data analyst": {
 "at": "2026-12-12T18:32:52+00:00",
@@ -127,6 +139,10 @@
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "MAYBE"
 },
+"compass health network|healthcare quality data analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
+},
 "corewell health|business intelligence analyst": {
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "MAYBE"
@@ -134,6 +150,10 @@
 "corewell health|business intelligence developer senior": {
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "SKIP"
+},
+"crescent analytics|junior financial data analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
 },
 "crown equipment|business data analyst": {
 "at": "2026-12-12T18:32:52+00:00",
@@ -147,6 +167,10 @@
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "SKIP"
 },
+"cytokinetics|contract hr operations analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
+},
 "definitive healthcare|revenue operations analyst": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "APPLY"
@@ -157,6 +181,14 @@
 },
 "delta computer consulting|utility inspection program data analyst": {
 "at": "2026-12-10T22:12:34+00:00",
+"verdict": "MAYBE"
+},
+"dla piper|sr analyst business intelligence analytics": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
+},
+"drw|data analyst exploration": {
+"at": "2026-12-13T18:09:25+00:00",
 "verdict": "MAYBE"
 },
 "duetti|business analyst": {
@@ -190,6 +222,10 @@
 "gainwell technologies|senior professional business analyst provider": {
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "SKIP"
+},
+"general dynamics information technology|metrics and reporting analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
 },
 "general dynamics information technology|operations analyst technician": {
 "at": "2026-12-12T18:32:52+00:00",
@@ -231,8 +267,16 @@
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "MAYBE"
 },
+"haystack|data analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
+},
 "heico|senior erp business analyst": {
 "at": "2026-12-12T18:32:52+00:00",
+"verdict": "MAYBE"
+},
+"horizon media|analyst business intelligence": {
+"at": "2026-12-13T18:09:25+00:00",
 "verdict": "MAYBE"
 },
 "huntington national bank|senior commercial data and insights analyst": {
@@ -262,6 +306,10 @@
 "intellibee|business intelligence programmer analyst": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "SKIP"
+},
+"intepros|data governance consultant": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
 },
 "johns hopkins university|research data analyst som dom gastroenterology": {
 "at": "2026-12-10T22:12:34+00:00",
@@ -323,6 +371,14 @@
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "MAYBE"
 },
+"northwestern university|research data analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
+},
+"options clearing corporation occ|associate data governance": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "SKIP"
+},
 "osi digital|salesforce business analyst": {
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "MAYBE"
@@ -379,9 +435,21 @@
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "SKIP"
 },
+"s and p global|product analyst loan pricing": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "SKIP"
+},
+"santander|data quality analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
+},
 "sarah cannon research institute|sr clinical data analyst remote us": {
 "at": "2026-12-12T18:32:52+00:00",
 "verdict": "MAYBE"
+},
+"scan health plan|senior analyst data governance ai enablement": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
 },
 "schneider electric|finance business analyst reporting": {
 "at": "2026-12-10T22:12:34+00:00",
@@ -391,8 +459,16 @@
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "MAYBE"
 },
+"select brands|data analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
+},
 "sentara health|senior healthcare data analyst": {
 "at": "2026-12-12T18:32:52+00:00",
+"verdict": "MAYBE"
+},
+"sidram technologies|business analyst data analyst technology data asset management": {
+"at": "2026-12-13T18:09:25+00:00",
 "verdict": "MAYBE"
 },
 "siemens healthineers|sr business analyst finance systems sap fico": {
@@ -471,9 +547,17 @@
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "APPLY"
 },
+"washington state health care authority|business analyst": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "APPLY"
+},
 "washington state health care authority|taa system analyst business analyst journey internal only": {
 "at": "2026-12-10T22:12:34+00:00",
 "verdict": "SKIP"
+},
+"wave life sciences|senior it business analyst glp gmp": {
+"at": "2026-12-13T18:09:25+00:00",
+"verdict": "MAYBE"
 },
 "wellmark blue cross and blue shield|data governance analyst open to hiring at sr data governance analyst": {
 "at": "2026-12-12T18:32:52+00:00",
